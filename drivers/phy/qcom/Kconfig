@@ -13,12 +13,11 @@ config PHY_QCOM_IPQ4019_USB
 	  Support for the USB PHY-s on Qualcomm IPQ40xx SoC-s.
 
 config PHY_QCOM_QMP_COMBO
-	bool "Qualcomm QMP USB3-DP Combo PHY driver"
+	bool "Qualcomm QMP USB3 and USB3-DP Combo PHY driver"
 	depends on PHY && ARCH_SNAPDRAGON
 	help
-	  Enable this to support the USB3-DP Combo QMP PHY on various Qualcomm
-	  chipsets. This driver supports the USB3 PHY functionality of the combo
-	  PHY (USB3 + DisplayPort). Currently only USB3 mode is supported.
+	  Enable USB3 on Qualcomm QMP USB-only and USB3 + DisplayPort PHYs.
+	  This driver configures USB mode only.
 
 config PHY_QCOM_QMP_PCIE
 	bool "Qualcomm QMP PCIe PHY driver"

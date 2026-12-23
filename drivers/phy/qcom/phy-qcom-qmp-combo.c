@@ -8,9 +8,11 @@
 #include <dm/device_compat.h>
 #include <dm/devres.h>
 #include <dm/ofnode.h>
+#include <dt-bindings/phy/phy-qcom-qmp.h>
 #include <generic-phy.h>
 #include <reset.h>
 #include <power/regulator.h>
+#include <soc/qcom/regulator.h>
 #include <asm/io.h>
 #include <asm-generic/gpio.h>
 #include <linux/bitops.h>
@@ -22,7 +24,6 @@
 #include "phy-qcom-qmp-common.h"
 
 #include "phy-qcom-qmp.h"
-#include "phy-qcom-qmp-pcs-misc-v3.h"
 #include "phy-qcom-qmp-pcs-usb-v4.h"
 #include "phy-qcom-qmp-dp-com-v3.h"
 
@@ -43,10 +44,6 @@
 /* QPHY_V3_DP_COM_TYPEC_CTRL register bits */
 #define SW_PORTSELECT_VAL                       BIT(0)
 #define SW_PORTSELECT_MUX                       BIT(1)
-
-/* PHY slot identifiers for device tree phandle arguments */
-#define QMP_USB43DP_USB3_PHY    0
-#define QMP_USB43DP_DP_PHY      1
 
 #define PHY_INIT_COMPLETE_TIMEOUT		10000
 
@@ -82,7 +79,6 @@ struct qmp_combo_offsets {
 	u16 txb;
 	u16 rxb;
 	u16 usb3_serdes;
-	u16 usb3_pcs_misc;
 	u16 usb3_pcs;
 	u16 usb3_pcs_usb;
 };
@@ -98,9 +94,16 @@ static const struct qmp_combo_offsets qmp_combo_offsets_v3 = {
 	.txb		= 0x1600,
 	.rxb		= 0x1800,
 	.usb3_serdes	= 0x1000,
-	.usb3_pcs_misc	= 0x1a00,
 	.usb3_pcs	= 0x1c00,
 	.usb3_pcs_usb	= 0x1f00,
+};
+
+static const struct qmp_combo_offsets qmp_uniphy_offsets_v4 = {
+	.usb3_serdes	= 0x0000,
+	.txa		= 0x0200,
+	.rxa		= 0x0400,
+	.usb3_pcs	= 0x0800,
+	.usb3_pcs_usb	= 0x0e00,
 };
 
 static const struct qmp_phy_init_tbl sm8150_usb3_serdes_tbl[] = {
@@ -144,6 +147,75 @@ static const struct qmp_phy_init_tbl sm8150_usb3_serdes_tbl[] = {
 	QMP_PHY_INIT_CFG(QSERDES_V4_COM_BIN_VCOCAL_CMP_CODE1_MODE1, 0xca),
 	QMP_PHY_INIT_CFG(QSERDES_V4_COM_BIN_VCOCAL_CMP_CODE2_MODE1, 0x1e),
 	QMP_PHY_INIT_CFG(QSERDES_V4_COM_BIN_VCOCAL_HSCLK_SEL, 0x11),
+};
+
+/*
+ * Linux drivers/phy/qualcomm/phy-qcom-qmp-usb.c supplies the UniPHY
+ * settings. The combo PHY already has matching SerDes and PCS_USB tables.
+ */
+static const struct qmp_phy_init_tbl sm8250_usb3_uniphy_tx_tbl[] = {
+	QMP_PHY_INIT_CFG(QSERDES_V4_TX_RCV_DETECT_LVL_2, 0x12),
+	QMP_PHY_INIT_CFG(QSERDES_V4_TX_LANE_MODE_1, 0xd5),
+	QMP_PHY_INIT_CFG(QSERDES_V4_TX_LANE_MODE_2, 0x82),
+	QMP_PHY_INIT_CFG(QSERDES_V4_TX_PI_QEC_CTRL, 0x40),
+	QMP_PHY_INIT_CFG(QSERDES_V4_TX_RES_CODE_LANE_OFFSET_TX, 0x11),
+	QMP_PHY_INIT_CFG(QSERDES_V4_TX_RES_CODE_LANE_OFFSET_RX, 0x02),
+};
+
+static const struct qmp_phy_init_tbl sm8250_usb3_uniphy_rx_tbl[] = {
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_MODE_00_HIGH4, 0xb8),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_MODE_00_HIGH3, 0xff),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_MODE_00_HIGH2, 0xbf),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_MODE_00_HIGH, 0x7f),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_MODE_00_LOW, 0x7f),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_MODE_01_HIGH4, 0xb4),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_MODE_01_HIGH3, 0x7b),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_MODE_01_HIGH2, 0x5c),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_MODE_01_HIGH, 0xdc),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_MODE_01_LOW, 0xdc),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_UCDR_PI_CONTROLS, 0x99),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_UCDR_SB2_THRESH1, 0x04),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_UCDR_SB2_THRESH2, 0x08),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_UCDR_SB2_GAIN1, 0x05),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_UCDR_SB2_GAIN2, 0x05),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_UCDR_FASTLOCK_FO_GAIN, 0x2f),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_UCDR_FASTLOCK_COUNT_LOW, 0xff),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_UCDR_FASTLOCK_COUNT_HIGH, 0x0f),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_UCDR_SO_SATURATION_AND_ENABLE, 0x7f),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_UCDR_FO_GAIN, 0x0a),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_VGA_CAL_CNTRL1, 0x54),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_VGA_CAL_CNTRL2, 0x0c),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_EQU_ADAPTOR_CNTRL2, 0x0f),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_EQU_ADAPTOR_CNTRL3, 0x4a),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_EQU_ADAPTOR_CNTRL4, 0x0a),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_DFE_EN_TIMER, 0x04),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_EQ_OFFSET_ADAPTOR_CNTRL1, 0x47),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_OFFSET_ADAPTOR_CNTRL2, 0x80),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_SIGDET_CNTRL, 0x04),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_SIGDET_DEGLITCH_CNTRL, 0x0e),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_IDAC_TSETTLE_HIGH, 0x00),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_RX_IDAC_TSETTLE_LOW, 0xc0),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_DFE_CTLE_POST_CAL_OFFSET, 0x38),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_UCDR_SO_GAIN, 0x06),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_DCC_CTRL1, 0x0c),
+	QMP_PHY_INIT_CFG(QSERDES_V4_RX_GM_CAL, 0x1f),
+};
+
+static const struct qmp_phy_init_tbl sm8250_usb3_uniphy_pcs_tbl[] = {
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_LOCK_DETECT_CONFIG1, 0xd0),
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_LOCK_DETECT_CONFIG2, 0x07),
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_LOCK_DETECT_CONFIG3, 0x20),
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_LOCK_DETECT_CONFIG6, 0x13),
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_RCVR_DTCT_DLY_P1U2_L, 0xe7),
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_RCVR_DTCT_DLY_P1U2_H, 0x03),
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_RX_SIGDET_LVL, 0xa9),
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_PCS_TX_RX_CONFIG, 0x0c),
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_CDR_RESET_TIME, 0x0a),
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_ALIGN_DETECT_CONFIG1, 0x88),
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_ALIGN_DETECT_CONFIG2, 0x13),
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_EQ_CONFIG1, 0x4b),
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_EQ_CONFIG5, 0x10),
+	QMP_PHY_INIT_CFG(QPHY_V4_PCS_REFGEN_REQ_CONFIG1, 0x21),
 };
 
 static const struct qmp_phy_init_tbl sm8250_usb3_tx_tbl[] = {
@@ -325,6 +397,10 @@ static const struct qmp_phy_init_tbl qmp_v3_usb3_pcs_tbl[] = {
 };
 
 struct qmp_phy_cfg {
+	const char * const *clk_list;
+	int num_clks;
+	const char *pipe_clk_name;
+	bool is_uniphy;
 	const struct qmp_combo_offsets *offsets;
 	const struct qmp_combo_regs *regs;
 	const struct qmp_phy_init_tbl *serdes_tbl;
@@ -343,9 +419,13 @@ struct qmp_phy_cfg {
 	bool has_pwrdn_delay;
 };
 
-/* list of clocks required by phy */
-static const char * const qmp_combo_phy_clk_l[] = {
+/* Enable the PIPE clock separately after programming the SerDes. */
+static const char * const qmp_combo_clks[] = {
 	"aux", "com_aux",
+};
+
+static const char * const qmp_uniphy_clks[] = {
+	"aux", "ref", "com_aux",
 };
 
 /* list of regulators */
@@ -364,14 +444,10 @@ struct qmp_combo {
 	void __iomem *rx2;
 	void __iomem *pcs;
 	void __iomem *pcs_usb;
-	void __iomem *pcs_misc;
 	struct clk *clks;
 	struct clk *pipe_clk;
-	int num_clks;
 	struct reset_ctl_bulk resets;
-	int num_resets;
-	struct udevice **vregs;
-	int num_vregs;
+	struct qcom_supply *supplies;
 	const struct qmp_phy_cfg *cfg;
 	bool orientation_reversed;
 };
@@ -402,67 +478,22 @@ static inline void qphy_clrbits(void __iomem *base, u32 offset, u32 val)
 
 static int qmp_combo_com_exit(struct qmp_combo *qmp)
 {
-	int i, ret;
+	int i;
 
-	for (i = 0; i < qmp->num_clks; i++)
+	for (i = 0; i < qmp->cfg->num_clks; i++)
 		clk_disable(&qmp->clks[i]);
 
 	reset_assert_bulk(&qmp->resets);
-
-	for (i = qmp->num_vregs - 1; i >= 0; i--) {
-		ret = regulator_set_enable(qmp->vregs[i], false);
-		if (ret)
-			dev_warn(qmp->dev, "failed to disable %s: %d\n",
-				 qmp->cfg->vreg_list[i], ret);
-	}
+	qcom_supplies_disable(qmp->supplies, qmp->cfg->num_vregs);
 
 	return 0;
 }
 
-static int qmp_combo_com_init(struct qmp_combo *qmp)
+static void qmp_combo_init_dp_common(struct qmp_combo *qmp)
 {
 	void __iomem *com = qmp->com;
-	void __iomem *pcs = qmp->pcs;
 	u32 val;
-	int ret, i;
 
-	ret = reset_assert_bulk(&qmp->resets);
-	if (ret) {
-		printf("Failed to assert resets: %d\n", ret);
-		return ret;
-	}
-
-	ret = reset_deassert_bulk(&qmp->resets);
-	if (ret) {
-		printf("Failed to deassert resets: %d\n", ret);
-		return ret;
-	}
-
-	for (i = 0; i < qmp->num_vregs; i++) {
-		ret = regulator_set_enable(qmp->vregs[i], true);
-		if (ret) {
-			dev_err(qmp->dev, "Failed to enable regulator %d: %d\n", i, ret);
-			while (--i >= 0)
-				regulator_set_enable(qmp->vregs[i], false);
-			reset_assert_bulk(&qmp->resets);
-			return ret;
-		}
-	}
-
-	for (i = 0; i < qmp->num_clks; i++) {
-		ret = clk_enable(&qmp->clks[i]);
-		if (ret) {
-			printf("Failed to enable clock %d: %d\n", i, ret);
-			while (--i >= 0)
-				clk_disable(&qmp->clks[i]);
-			for (i = qmp->num_vregs - 1; i >= 0; i--)
-				regulator_set_enable(qmp->vregs[i], false);
-			reset_assert_bulk(&qmp->resets);
-			return ret;
-		}
-	}
-
-	/* Common block register writes */
 	qphy_setbits(com, QPHY_V3_DP_COM_POWER_DOWN_CTRL, SW_PWRDN);
 	qphy_setbits(com, QPHY_V3_DP_COM_RESET_OVRD_CTRL,
 		     SW_DPPHY_RESET_MUX | SW_DPPHY_RESET |
@@ -482,10 +513,54 @@ static int qmp_combo_com_init(struct qmp_combo *qmp)
 	qphy_clrbits(com, QPHY_V3_DP_COM_SWI_CTRL, 0x03);
 
 	qphy_clrbits(com, QPHY_V3_DP_COM_SW_RESET, SW_RESET);
+}
+
+static int qmp_combo_com_init(struct qmp_combo *qmp)
+{
+	void __iomem *pcs = qmp->pcs;
+	int ret, i;
+
+	ret = reset_assert_bulk(&qmp->resets);
+	if (ret) {
+		printf("Failed to assert resets: %d\n", ret);
+		return ret;
+	}
+
+	ret = reset_deassert_bulk(&qmp->resets);
+	if (ret) {
+		printf("Failed to deassert resets: %d\n", ret);
+		return ret;
+	}
+
+	for (i = 0; i < qmp->cfg->num_vregs; i++) {
+		ret = qcom_supply_set(&qmp->supplies[i], true);
+		if (ret) {
+			dev_err(qmp->dev, "Failed to enable regulator %d: %d\n", i, ret);
+			goto disable_supplies;
+		}
+	}
+
+	for (i = 0; i < qmp->cfg->num_clks; i++) {
+		ret = clk_enable(&qmp->clks[i]);
+		if (ret) {
+			printf("Failed to enable clock %d: %d\n", i, ret);
+			while (--i >= 0)
+				clk_disable(&qmp->clks[i]);
+			goto disable_supplies;
+		}
+	}
+
+	if (qmp->com)
+		qmp_combo_init_dp_common(qmp);
 
 	qphy_setbits(pcs, qmp->cfg->regs->pwrdn_ctrl, SW_PWRDN);
 
 	return 0;
+
+disable_supplies:
+	reset_assert_bulk(&qmp->resets);
+	qcom_supplies_disable(qmp->supplies, qmp->cfg->num_vregs);
+	return ret;
 }
 
 static int qmp_combo_usb_power_on(struct qmp_combo *qmp)
@@ -512,10 +587,12 @@ static int qmp_combo_usb_power_on(struct qmp_combo *qmp)
 
 	/* Tx, Rx configurations */
 	qmp_configure_lane(qmp->dev, tx, cfg->tx_tbl, cfg->tx_tbl_num, 1);
-	qmp_configure_lane(qmp->dev, tx2, cfg->tx_tbl, cfg->tx_tbl_num, 2);
+	if (tx2)
+		qmp_configure_lane(qmp->dev, tx2, cfg->tx_tbl, cfg->tx_tbl_num, 2);
 
 	qmp_configure_lane(qmp->dev, rx, cfg->rx_tbl, cfg->rx_tbl_num, 1);
-	qmp_configure_lane(qmp->dev, rx2, cfg->rx_tbl, cfg->rx_tbl_num, 2);
+	if (rx2)
+		qmp_configure_lane(qmp->dev, rx2, cfg->rx_tbl, cfg->rx_tbl_num, 2);
 
 	/* PCS configuration */
 	qmp_configure(qmp->dev, pcs, cfg->pcs_tbl, cfg->pcs_tbl_num);
@@ -586,8 +663,9 @@ static int qmp_combo_power_off(struct phy *phy)
 	/* Put PHY into POWER DOWN state: active low */
 	qphy_clrbits(qmp->pcs, qmp->cfg->regs->pwrdn_ctrl, SW_PWRDN);
 
-	/* Power down common block */
-	qphy_clrbits(com, QPHY_V3_DP_COM_POWER_DOWN_CTRL, SW_PWRDN);
+	/* Only combo PHYs have a DP common block. */
+	if (com)
+		qphy_clrbits(com, QPHY_V3_DP_COM_POWER_DOWN_CTRL, SW_PWRDN);
 
 	return qmp_combo_com_exit(qmp);
 }
@@ -603,15 +681,14 @@ static int qmp_combo_reset_init(struct qmp_combo *qmp)
 		return ret;
 	}
 
-	qmp->num_resets = qmp->resets.count;
-
 	return 0;
 }
 
 static int qmp_combo_clk_init(struct qmp_combo *qmp)
 {
 	struct udevice *dev = qmp->dev;
-	int num = ARRAY_SIZE(qmp_combo_phy_clk_l);
+	const struct qmp_phy_cfg *cfg = qmp->cfg;
+	int num = cfg->num_clks;
 	int i, ret;
 
 	qmp->clks = devm_kcalloc(dev, num, sizeof(*qmp->clks), GFP_KERNEL);
@@ -619,15 +696,14 @@ static int qmp_combo_clk_init(struct qmp_combo *qmp)
 		return -ENOMEM;
 
 	for (i = 0; i < num; i++) {
-		ret = clk_get_by_name(dev, qmp_combo_phy_clk_l[i], &qmp->clks[i]);
+		ret = clk_get_by_name(dev, cfg->clk_list[i], &qmp->clks[i]);
 		if (ret) {
 			dev_err(dev, "failed to get %s clock: %d\n",
-				qmp_combo_phy_clk_l[i], ret);
+				cfg->clk_list[i], ret);
 			return ret;
 		}
 	}
 
-	qmp->num_clks = num;
 	return 0;
 }
 
@@ -641,13 +717,13 @@ static int qmp_combo_vreg_init(struct qmp_combo *qmp)
 	if (!num)
 		return 0;
 
-	qmp->vregs = devm_kcalloc(dev, num, sizeof(*qmp->vregs), GFP_KERNEL);
-	if (!qmp->vregs)
+	qmp->supplies = devm_kcalloc(dev, num, sizeof(*qmp->supplies), GFP_KERNEL);
+	if (!qmp->supplies)
 		return -ENOMEM;
 
 	for (i = 0; i < num; i++) {
 		ret = device_get_supply_regulator(dev, cfg->vreg_list[i],
-						  &qmp->vregs[i]);
+						  &qmp->supplies[i].reg);
 		if (ret) {
 			dev_err(dev, "failed to get regulator %s: %d\n",
 				cfg->vreg_list[i], ret);
@@ -655,7 +731,6 @@ static int qmp_combo_vreg_init(struct qmp_combo *qmp)
 		}
 	}
 
-	qmp->num_vregs = num;
 	return 0;
 }
 
@@ -701,27 +776,28 @@ static int qmp_combo_parse_dt(struct qmp_combo *qmp)
 	if (IS_ERR(base))
 		return PTR_ERR(base);
 
-	qmp->orientation_reversed = qmp_combo_read_orientation();
+	if (!cfg->is_uniphy) {
+		qmp->orientation_reversed = qmp_combo_read_orientation();
+		qmp->com = base + offs->com;
+		qmp->tx2 = base + offs->txb;
+		qmp->rx2 = base + offs->rxb;
+	}
 
-	qmp->com = base + offs->com;
 	qmp->serdes = base + offs->usb3_serdes;
 	qmp->tx = base + offs->txa;
 	qmp->rx = base + offs->rxa;
-	qmp->tx2 = base + offs->txb;
-	qmp->rx2 = base + offs->rxb;
 	qmp->pcs = base + offs->usb3_pcs;
 	qmp->pcs_usb = base + offs->usb3_pcs_usb;
-	qmp->pcs_misc = base + offs->usb3_pcs_misc;
 
 	ret = qmp_combo_clk_init(qmp);
 	if (ret)
 		return ret;
 
-	qmp->pipe_clk = devm_clk_get(dev, "usb3_pipe");
+	qmp->pipe_clk = devm_clk_get(dev, cfg->pipe_clk_name);
 	if (IS_ERR(qmp->pipe_clk)) {
 		dev_err(dev, "failed to get pipe clock (%ld)\n",
 			PTR_ERR(qmp->pipe_clk));
-		return ret;
+		return PTR_ERR(qmp->pipe_clk);
 	}
 
 	ret = qmp_combo_reset_init(qmp);
@@ -738,7 +814,6 @@ static int qmp_combo_parse_dt(struct qmp_combo *qmp)
 static int qmp_combo_probe(struct udevice *dev)
 {
 	struct qmp_combo *qmp = dev_get_priv(dev);
-	int ret;
 
 	qmp->dev = dev;
 	qmp->cfg = (const struct qmp_phy_cfg *)dev_get_driver_data(dev);
@@ -747,12 +822,13 @@ static int qmp_combo_probe(struct udevice *dev)
 		return -EINVAL;
 	}
 
-	ret = qmp_combo_parse_dt(qmp);
-
-	return ret;
+	return qmp_combo_parse_dt(qmp);
 }
 
 static const struct qmp_phy_cfg sc7280_usb3dpphy_cfg = {
+	.clk_list		= qmp_combo_clks,
+	.num_clks		= ARRAY_SIZE(qmp_combo_clks),
+	.pipe_clk_name		= "usb3_pipe",
 	.offsets		= &qmp_combo_offsets_v3,
 	.regs			= &qmp_combo_regs_v4,
 	.serdes_tbl		= sm8150_usb3_serdes_tbl,
@@ -771,7 +847,33 @@ static const struct qmp_phy_cfg sc7280_usb3dpphy_cfg = {
 	.has_pwrdn_delay	= true,
 };
 
+static const struct qmp_phy_cfg sm8250_usb3_uniphy_cfg = {
+	.clk_list		= qmp_uniphy_clks,
+	.num_clks		= ARRAY_SIZE(qmp_uniphy_clks),
+	.pipe_clk_name		= "pipe",
+	.is_uniphy		= true,
+	.offsets		= &qmp_uniphy_offsets_v4,
+	.regs			= &qmp_combo_regs_v4,
+	.serdes_tbl		= sm8150_usb3_serdes_tbl,
+	.serdes_tbl_num		= ARRAY_SIZE(sm8150_usb3_serdes_tbl),
+	.tx_tbl			= sm8250_usb3_uniphy_tx_tbl,
+	.tx_tbl_num		= ARRAY_SIZE(sm8250_usb3_uniphy_tx_tbl),
+	.rx_tbl			= sm8250_usb3_uniphy_rx_tbl,
+	.rx_tbl_num		= ARRAY_SIZE(sm8250_usb3_uniphy_rx_tbl),
+	.pcs_tbl		= sm8250_usb3_uniphy_pcs_tbl,
+	.pcs_tbl_num		= ARRAY_SIZE(sm8250_usb3_uniphy_pcs_tbl),
+	.pcs_usb_tbl		= sm8250_usb3_pcs_usb_tbl,
+	.pcs_usb_tbl_num	= ARRAY_SIZE(sm8250_usb3_pcs_usb_tbl),
+	.vreg_list		= qmp_phy_vreg_l,
+	.num_vregs		= ARRAY_SIZE(qmp_phy_vreg_l),
+
+	.has_pwrdn_delay	= true,
+};
+
 static const struct qmp_phy_cfg sdm845_usb3dpphy_cfg = {
+	.clk_list		= qmp_combo_clks,
+	.num_clks		= ARRAY_SIZE(qmp_combo_clks),
+	.pipe_clk_name		= "usb3_pipe",
 	.offsets		= &qmp_combo_offsets_v3,
 	.regs			= &qmp_combo_regs_v3,
 	.serdes_tbl		= qmp_v3_usb3_serdes_tbl,
@@ -790,14 +892,15 @@ static const struct qmp_phy_cfg sdm845_usb3dpphy_cfg = {
 
 static int qmp_combo_xlate(struct phy *phy, struct ofnode_phandle_args *args)
 {
-	if (args->args_count != 1) {
-		debug("Invalid args_count: %d\n", args->args_count);
+	struct qmp_combo *qmp = dev_get_priv(phy->dev);
+
+	/* UniPHY has no selector. Combo PHYs expose USB3 at index zero. */
+	if (qmp->cfg->is_uniphy) {
+		if (args->args_count)
+			return -EINVAL;
+	} else if (args->args_count != 1 || args->args[0] != QMP_USB43DP_USB3_PHY) {
 		return -EINVAL;
 	}
-
-	/* We only support the USB3 phy at slot 0 */
-	if (args->args[0] == QMP_USB43DP_DP_PHY)
-		return -EINVAL;
 
 	phy->id = QMP_USB43DP_USB3_PHY;
 
@@ -814,6 +917,10 @@ static const struct udevice_id qmp_combo_ids[] = {
 	{
 		.compatible = "qcom,sc7280-qmp-usb3-dp-phy",
 		.data = (ulong)&sc7280_usb3dpphy_cfg,
+	},
+	{
+		.compatible = "qcom,sm8250-qmp-usb3-uni-phy",
+		.data = (ulong)&sm8250_usb3_uniphy_cfg,
 	},
 	{
 		.compatible = "qcom,sdm845-qmp-usb3-dp-phy",
