@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+/ {
+	/* Linux uses these names for the ALSA card identifier. */
+	sysinfo {
+		compatible = "u-boot,sysinfo-smbios";
+
+		smbios {
+			system {
+				manufacturer = "damo";
+				product = "cockpit8250";
+			};
+
+			baseboard {
+				manufacturer = "damo";
+				product = "cockpit8250";
+			};
+		};
+	};
+};
