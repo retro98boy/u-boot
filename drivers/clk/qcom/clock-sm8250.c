@@ -17,6 +17,8 @@
 
 #define GCC_SE12_UART_RCG_REG 0x184D0
 #define GCC_SDCC2_APPS_CLK_SRC_REG 0x1400c
+#define GCC_USB30_SEC_MASTER_CLK_SRC_REG 0x10020
+#define GCC_USB30_SEC_MOCK_UTMI_CLK_SRC_REG 0x10038
 
 #define APCS_GPLL9_STATUS 0x1c000
 #define APCS_GPLLX_ENA_REG 0x52018
@@ -47,6 +49,15 @@ static const struct freq_tbl ftbl_gcc_sdcc2_apps_clk_src[] = {
 	{}
 };
 
+static const struct freq_tbl ftbl_gcc_usb30_sec_master_clk_src[] = {
+	F(33333333, CFG_CLK_SRC_GPLL0_EVEN, 9, 0, 0),
+	F(66666667, CFG_CLK_SRC_GPLL0_EVEN, 4.5, 0, 0),
+	F(133333333, CFG_CLK_SRC_GPLL0, 4.5, 0, 0),
+	F(200000000, CFG_CLK_SRC_GPLL0, 3, 0, 0),
+	F(240000000, CFG_CLK_SRC_GPLL0, 2.5, 0, 0),
+	{}
+};
+
 static struct pll_vote_clk gpll9_vote_clk = {
 	.status = APCS_GPLL9_STATUS,
 	.status_bit = BIT(31),
@@ -64,6 +75,16 @@ static ulong sm8250_set_rate(struct clk *clk, ulong rate)
 		      priv->data->clks[clk->id].name, rate);
 
 	switch (clk->id) {
+	case GCC_USB30_SEC_MASTER_CLK:
+		freq = qcom_find_freq(ftbl_gcc_usb30_sec_master_clk_src, rate);
+		clk_rcg_set_rate_mnd(priv->base, GCC_USB30_SEC_MASTER_CLK_SRC_REG,
+				     freq->pre_div, freq->m, freq->n, freq->src, 8);
+		return freq->freq;
+	case GCC_USB30_SEC_MOCK_UTMI_CLK:
+		/* Select the 19.2 MHz XO with a unity HID divider. */
+		clk_rcg_set_rate_mnd(priv->base, GCC_USB30_SEC_MOCK_UTMI_CLK_SRC_REG,
+				     1, 0, 0, CFG_CLK_SRC_CXO, 0);
+		return 19200000;
 	case GCC_QUPV3_WRAP1_S4_CLK: /*UART2*/
 		freq = qcom_find_freq(ftbl_gcc_qupv3_wrap1_s4_clk_src, rate);
 		clk_rcg_set_rate_mnd(priv->base, GCC_SE12_UART_RCG_REG,
