@@ -14,6 +14,7 @@
 #include <log.h>
 
 #include <soc/qcom/cmd-db.h>
+#include <soc/qcom/regulator.h>
 #include <soc/qcom/rpmh.h>
 
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
@@ -147,8 +148,8 @@ struct rpmh_vreg_hw_data {
  *				wait for an ACK from RPMh before continuing even
  *				if it corresponds to a strictly lower power
  *				state (e.g. enabled --> disabled).
- * @enabled:			Flag indicating if the regulator is enabled or
- *				not
+ * @supply:			Vote on the optional parent regulator
+ * @enable_count:		Number of users, or -EINVAL before the first vote
  * @bypassed:			Boolean indicating if the regulator is in
  *				bypass (pass-through) mode or not.  This is
  *				only used by BOB rpmh-regulator resources.
@@ -161,9 +162,8 @@ struct rpmh_vreg {
 	u32				addr;
 	const struct rpmh_vreg_hw_data	*hw_data;
 	bool				always_wait_for_ack;
-	struct udevice			*supply;
-
-	int				enabled;
+	struct qcom_supply		supply;
+	int				enable_count;
 	bool				bypassed;
 	int				uv;
 	int			mode;
@@ -270,11 +270,8 @@ static int rpmh_regulator_vrm_set_value(struct udevice *rdev,
 
 	debug("%s: set_value %d (current %d)\n", rdev->name, uv, vreg->uv);
 
-	if (vreg->enabled == -EINVAL) {
-		/*
-		 * Cache the voltage and send it later when the regulator is
-		 * enabled or disabled.
-		 */
+	if (vreg->enable_count == -EINVAL) {
+		/* Apply the cached voltage on the first enable. */
 		vreg->uv = uv;
 		return 0;
 	}
@@ -350,28 +347,23 @@ static int rpmh_regulator_vrm_set_mode(struct udevice *rdev,
 static int rpmh_regulator_is_enabled(struct udevice *rdev)
 {
 	struct rpmh_vreg *vreg = dev_get_priv(rdev);
+	struct tcs_cmd cmd = {
+		.addr = vreg->addr + RPMH_REGULATOR_REG_ENABLE,
+	};
 	int ret;
 
-	debug("%s: is_enabled %d\n", rdev->name, vreg->enabled);
+	if (vreg->enable_count >= 0)
+		return vreg->enable_count > 0;
 
-	if (vreg->enabled < 0) {
-		struct tcs_cmd cmd = {
-			.addr = vreg->addr + RPMH_REGULATOR_REG_ENABLE,
-		};
-		ret = rpmh_regulator_read_data(vreg, &cmd);
-		/*
-		 * Don't override if disabled since we will also vote the right voltage
-		 * while enabling
-		 */
-		if (!ret && cmd.data)
-			vreg->enabled = cmd.data & RPMH_REGULATOR_ENABLE_MASK;
-	}
+	/* Reading the boot firmware's state does not acquire a vote. */
+	ret = rpmh_regulator_read_data(vreg, &cmd);
+	if (ret)
+		return ret;
 
-	return vreg->enabled > 0;
+	return !!(cmd.data & RPMH_REGULATOR_ENABLE_MASK);
 }
 
-static int rpmh_regulator_set_enable_state(struct udevice *rdev,
-					   bool enable)
+static int rpmh_regulator_set_enable_state(struct udevice *rdev, bool enable)
 {
 	struct rpmh_vreg *vreg = dev_get_priv(rdev);
 	struct tcs_cmd cmd = {
@@ -380,48 +372,62 @@ static int rpmh_regulator_set_enable_state(struct udevice *rdev,
 	};
 	int ret;
 
-	debug("%s: set_enable %d (current %d)\n", rdev->name, enable,
-	      vreg->enabled);
+	if (!enable) {
+		struct dm_regulator_uclass_plat *plat = dev_get_uclass_plat(rdev);
 
-	if (vreg->enabled <= 0 && !enable)
-		return 0;
-	if (vreg->enabled >= 1 && enable) {
-		vreg->enabled++;
-		return 0;
-	}
-
-	if (vreg->supply) {
-		debug("%s: set supply %s enable state %d\n",
-		      rdev->name, vreg->supply->name, enable);
-		ret = regulator_set_enable(vreg->supply, enable);
-		if (ret < 0) {
-			debug("%s: failed to set supply %s enable state %d: %d\n",
-			      rdev->name, vreg->supply->name, enable, ret);
-			return ret;
+		if (vreg->enable_count > 1) {
+			vreg->enable_count--;
+			return 0;
 		}
+
+		/* Only an explicit boot-off request can drop a firmware vote. */
+		if (!vreg->enable_count || (vreg->enable_count < 0 && !plat->force_off))
+			return 0;
+
+		ret = rpmh_regulator_send_request(vreg, &cmd, true);
+		if (ret)
+			return ret;
+		vreg->enable_count = 0;
+
+		/*
+		 * Our vote is gone. Keep a failed supply release local so
+		 * consumers know they must enable this regulator again.
+		 */
+		qcom_supply_set(&vreg->supply, false);
+		return 0;
 	}
+
+	if (vreg->enable_count > 0) {
+		vreg->enable_count++;
+		return 0;
+	}
+
+	ret = qcom_supply_set(&vreg->supply, true);
+	if (ret)
+		return ret;
 
 	if (vreg->mode != -EINVAL) {
-		ret = rpmh_regulator_vrm_set_mode_bypass(vreg, vreg->mode, vreg->bypassed);
-		if (ret < 0)
-			return ret;
+		ret = rpmh_regulator_vrm_set_mode_bypass(vreg, vreg->mode,
+							 vreg->bypassed);
+		if (ret)
+			goto release_supply;
 	}
 
-	if (vreg->enabled == -EINVAL &&
-	    vreg->uv != -ENOTRECOVERABLE) {
-		ret = _rpmh_regulator_vrm_set_value(rdev,
-						    vreg->uv, true);
-		if (ret < 0)
-			return ret;
+	if (vreg->enable_count == -EINVAL && vreg->uv != -ENOTRECOVERABLE) {
+		ret = _rpmh_regulator_vrm_set_value(rdev, vreg->uv, true);
+		if (ret)
+			goto release_supply;
 	}
 
-	ret = rpmh_regulator_send_request(vreg, &cmd, enable);
-	if (!ret) {
-		if (vreg->enabled < 0)
-			vreg->enabled = 0;
-		vreg->enabled += enable ? 1 : -1;
-	}
+	ret = rpmh_regulator_send_request(vreg, &cmd, true);
+	if (ret)
+		goto release_supply;
 
+	vreg->enable_count = 1;
+	return 0;
+
+release_supply:
+	qcom_supply_set(&vreg->supply, false);
 	return ret;
 }
 
@@ -1046,13 +1052,13 @@ static int rpmh_regulator_probe(struct udevice *dev)
 
 	strlcpy(name, init_data->supply_name, sizeof(name));
 	strlcat(name, "-supply", sizeof(name));
-	ret = device_get_supply_regulator(dev->parent, name, &priv->supply);
+	ret = device_get_supply_regulator(dev->parent, name, &priv->supply.reg);
 	if (ret)
 		dev_warn(dev, "Failed to get supply regulator %s for %s: %d\n",
 		       init_data->supply_name, dev->name, ret);
 
 	priv->hw_data = init_data->hw_data;
-	priv->enabled = -EINVAL;
+	priv->enable_count = -EINVAL;
 	priv->uv = -ENOTRECOVERABLE;
 	if (dev_read_u32(dev, "regulator-initial-mode", &priv->mode))
 		priv->mode = -EINVAL;
