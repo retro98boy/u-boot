@@ -16,7 +16,9 @@
 #include <dm/devres.h>
 #include <generic-phy.h>
 #include <malloc.h>
+#include <power/regulator.h>
 #include <reset.h>
+#include <soc/qcom/regulator.h>
 
 #include <asm/io.h>
 #include <linux/bitops.h>
@@ -969,7 +971,7 @@ struct qmp_ufs_priv {
 	void __iomem *rx2;
 
 	struct clk *clks;
-	unsigned int clk_count;
+	struct qcom_supply *supplies;
 
 	struct reset_ctl *resets;
 	unsigned int reset_count;
@@ -1018,7 +1020,7 @@ static const char * const sm8450_ufs_phy_clk_l[] = {
 
 /* list of regulators */
 static const char * const qmp_ufs_vreg_l[] = {
-	"vdda-phy", "vdda-pll",
+	"vdda-phy-supply", "vdda-pll-supply",
 };
 
 /* list of resets */
@@ -1440,6 +1442,26 @@ static int qmp_ufs_do_reset(struct qmp_ufs_priv *qmp)
 	return 0;
 }
 
+static int qmp_ufs_power_off(struct phy *phy)
+{
+	struct qmp_ufs_priv *qmp = dev_get_priv(phy->dev);
+	const struct qmp_ufs_cfg *cfg = qmp->cfg;
+
+	if (!cfg->no_pcs_sw_reset)
+		qphy_setbits(qmp->pcs, cfg->regs[QPHY_SW_RESET], SW_RESET);
+
+	/* Stop the SerDes and PCS before dropping the clocks and supplies. */
+	qphy_clrbits(qmp->pcs, cfg->regs[QPHY_START_CTRL], SERDES_START | PCS_START);
+
+	/* Put PHY into POWER DOWN state: active low */
+	qphy_clrbits(qmp->pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL], SW_PWRDN);
+
+	clk_release_all(qmp->clks, cfg->num_clks);
+	qcom_supplies_disable(qmp->supplies, cfg->num_vregs);
+
+	return 0;
+}
+
 static int qmp_ufs_power_on(struct phy *phy)
 {
 	struct qmp_ufs_priv *qmp = dev_get_priv(phy->dev);
@@ -1447,9 +1469,25 @@ static int qmp_ufs_power_on(struct phy *phy)
 	void __iomem *pcs = qmp->pcs;
 	void __iomem *status;
 	unsigned int val;
-	int ret;
+	int i, ret;
 
-	/* Power down PHY */
+	for (i = 0; i < cfg->num_vregs; i++) {
+		ret = qcom_supply_set(&qmp->supplies[i], true);
+		if (ret) {
+			dev_err(phy->dev, "Failed to enable %s: %d\n", cfg->vreg_list[i], ret);
+			goto disable_supplies;
+		}
+	}
+
+	for (i = 0; i < cfg->num_clks; i++) {
+		ret = clk_enable(&qmp->clks[i]);
+		if (ret && ret != -ENOSYS) {
+			clk_release_all(qmp->clks, i);
+			goto disable_supplies;
+		}
+	}
+
+	/* The power-down control is active low. */
 	qphy_setbits(pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL], SW_PWRDN);
 
 	qmp_ufs_init_registers(qmp, cfg);
@@ -1458,7 +1496,7 @@ static int qmp_ufs_power_on(struct phy *phy)
 		ret = qmp_ufs_do_reset(qmp);
 		if (ret) {
 			dev_err(phy->dev, "qmp reset failed\n");
-			return ret;
+			goto power_off;
 		}
 	}
 
@@ -1473,36 +1511,42 @@ static int qmp_ufs_power_on(struct phy *phy)
 	ret = readl_poll_timeout(status, val, (val & PCS_READY), PHY_INIT_COMPLETE_TIMEOUT);
 	if (ret) {
 		dev_err(phy->dev, "phy initialization timed-out\n");
-		return ret;
+		goto power_off;
 	}
 
 	return 0;
-}
 
-static int qmp_ufs_power_off(struct phy *phy)
-{
-	struct qmp_ufs_priv *qmp = dev_get_priv(phy->dev);
-	const struct qmp_ufs_cfg *cfg = qmp->cfg;
+power_off:
+	qmp_ufs_power_off(phy);
+	return ret;
 
-	/* PHY reset */
-	qphy_setbits(qmp->pcs, cfg->regs[QPHY_SW_RESET], SW_RESET);
-
-	/* stop SerDes and Phy-Coding-Sublayer */
-	qphy_clrbits(qmp->pcs, cfg->regs[QPHY_START_CTRL],
-			SERDES_START | PCS_START);
-
-	/* Put PHY into POWER DOWN state: active low */
-	qphy_clrbits(qmp->pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL],
-			SW_PWRDN);
-
-	clk_release_all(qmp->clks, qmp->clk_count);
-
-	return 0;
+disable_supplies:
+	qcom_supplies_disable(qmp->supplies, cfg->num_vregs);
+	return ret;
 }
 
 static int qmp_ufs_vreg_init(struct udevice *dev, struct qmp_ufs_priv *qmp)
 {
-	/* TOFIX: Add regulator support, but they should be voted at boot time already */
+	const struct qmp_ufs_cfg *cfg = qmp->cfg;
+	int i, ret;
+
+	qmp->supplies = devm_kcalloc(dev, cfg->num_vregs, sizeof(*qmp->supplies), GFP_KERNEL);
+	if (!qmp->supplies)
+		return -ENOMEM;
+
+	for (i = 0; i < cfg->num_vregs; i++) {
+		ret = device_get_supply_regulator(dev, cfg->vreg_list[i], &qmp->supplies[i].reg);
+		/* Some boards rely on firmware for rails U-Boot cannot manage. */
+		if (ret == -ENOENT || ret == -ENOSYS)
+			continue;
+		if (ret == -ENODEV) {
+			dev_warn(dev, "No regulator for %s, relying on firmware\n",
+				 cfg->vreg_list[i]);
+			continue;
+		}
+		if (ret)
+			return ret;
+	}
 
 	return 0;
 }
@@ -1522,20 +1566,14 @@ static int qmp_ufs_reset_init(struct udevice *dev, struct qmp_ufs_priv *qmp)
 		ret = reset_get_by_index(dev, i, &qmp->resets[i]);
 		if (ret < 0) {
 			dev_err(dev, "failed to get reset %d\n", i);
-			goto reset_get_err;
+			reset_release_all(qmp->resets, qmp->reset_count);
+			return ret;
 		}
 
 		++qmp->reset_count;
 	}
 
 	return 0;
-
-reset_get_err:
-	ret = reset_release_all(qmp->resets, qmp->reset_count);
-	if (ret)
-		dev_warn(dev, "failed to disable all resets\n");
-
-	return ret;
 }
 
 static int qmp_ufs_clk_init(struct udevice *dev, struct qmp_ufs_priv *qmp)
@@ -1544,33 +1582,17 @@ static int qmp_ufs_clk_init(struct udevice *dev, struct qmp_ufs_priv *qmp)
 	int num = cfg->num_clks;
 	int i, ret;
 
-	qmp->clk_count = 0;
 	qmp->clks = devm_kcalloc(dev, num, sizeof(*qmp->clks), GFP_KERNEL);
 	if (!qmp->clks)
 		return -ENOMEM;
 
 	for (i = 0; i < num; i++) {
 		ret = clk_get_by_index(dev, i, &qmp->clks[i]);
-		if (ret < 0)
-			goto clk_get_err;
-
-		ret = clk_enable(&qmp->clks[i]);
-		if (ret && ret != -ENOSYS) {
-			dev_err(dev, "failed to enable clock %d\n", i);
-			goto clk_get_err;
-		}
-
-		++qmp->clk_count;
+		if (ret)
+			return ret;
 	}
 
 	return 0;
-
-clk_get_err:
-	ret = clk_release_all(qmp->clks, qmp->clk_count);
-	if (ret)
-		dev_warn(dev, "failed to disable all clocks\n");
-
-	return ret;
 }
 
 static int qmp_ufs_probe_generic_child(struct udevice *dev,
